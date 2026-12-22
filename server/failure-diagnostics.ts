@@ -35,10 +35,19 @@ export function platformTaskCode(value: unknown) {
 }
 
 export function generationDiagnostics(input: GenerationFinished) {
-  if (input.nodeType === 'stage3d') return scultaFailure(input);
+  const requested = input.requestedCount ?? 1;
+  const succeeded = input.succeededCount ?? (input.outcome === 'success' ? requested : 0);
+  const counts = {
+    requested_count: requested,
+    succeeded_count: succeeded,
+    failed_count: requested - succeeded,
+    ...(input.nodeDigest && /^[a-f0-9]{64}$/.test(input.nodeDigest) ? { node_id: input.nodeDigest } : {}),
+  };
+  if (input.nodeType === 'stage3d') return { ...counts, ...scultaFailure(input) };
   const { videoFrames, failureStage, upstreamErrorCode } = input;
   const failure = input.outcome === 'failure';
   return {
+    ...counts,
     ...(input.nodeType === 'video' && videoFrames && typeof videoFrames.first === 'boolean' && typeof videoFrames.last === 'boolean'
       ? { has_first_frame: videoFrames.first, has_last_frame: videoFrames.last } : {}),
     ...(failure && failureStage && (workflowStages.has(failureStage) || ['read', 'upload', 'quote', 'poll', 'download'].includes(failureStage))

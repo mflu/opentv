@@ -310,6 +310,8 @@ Seedance 2.6 活动沿用本页的 `home_banner` 和 `home_campaign` 事件。�
   - `work_id`: 项目 ID；`chat_id` / `turn_id`: 仅 Agent 触发时附带
   - `node_type`: `'text' | 'script' | 'director' | 'image' | 'video' | 'audio' | 'editor' | 'stage3d'`
   - 以下字段仅终态上报。`task_id` 为最后一次接受的 OpenDesign 媒体任务 ID（1–120 位英数字、下划线、连字符），`task_id_source=platform`。无合法上游 ID 时用本次 `generation_id`，`task_id_source=local`。不上传自定义接口返回的预测 ID。
+  - `requested_count` 是本次请求的生成条数（1–4），`succeeded_count` 是本次成功写入节点历史的条数，`failed_count` 等于前两者之差，包含失败、取消和未执行的条数。单条也记录三个字段。每条按一次生成计数，末条版本聚合的资产和旧版本不重复计数。无画布节点的单条任务按既有终态判断成功。
+  - `node_id` 仅用于关联同一节点的多次执行。对项目、画布、节点编号构成的 JSON 数组做 SHA-256，记录 64 位小写十六进制摘要。节点编号可由外部指定，禁止上报原值、节点名或提示词。无节点的任务省略该字段。
   - 视频终态的 `has_first_frame` 和 `has_last_frame` 分别表示是否发送首帧和尾帧。平台视频按提交载荷中的 `first_frame` 和 `last_frame` 角色计，风格参考图不算首帧。尚未提交时使用已解析的输入。无法判断时两项均省略，分析时要区分缺失和 `false`。
   - 节点失败沿用 `failure_stage`。按准备输入和模型解析 `prepare`、读取或校验素材 `read`、上传 `upload`、询价 `quote`、排队 `queue`、提交 `submit`、轮询 `poll`、直接生成 `generate`、下载 `download` 和保存 `save` 区分。只标记导致终止的操作。可回退的询价失败不单独计失败。阶段细分不改变五段计时、工作流阶段或 `error_category`。未选模式时模型不可用，单节点记一次准备失败，整图预检记一次 `workflow_run_finished`（`preflight`，执行节点数为零）。
   - 仅平台媒体任务接单后，轮询返回明确失败终态时记录 `upstream_error_code`。从任务的 `error.code` 或字符串 `error` 取值，去除首尾空白，统一小写。允许值为 `insufficient_balance`、`insufficient_credits`、`tier_limit_exceeded`、`plan_required`、`forbidden`、`not_entitled`、`unauthorized`、`auth_expired`、`invalid_token`、`token_expired`、`rate_limited`、`rate_limit_exceeded`、`too_many_requests`、`video_concurrency_limit_exceeded`、`request_state_unknown`、`content_policy_violation`、`input_image_rejected`、`inputimagesensitivecontentdetected`。未知或缺失记 `other`。不提取 HTTP 错误正文、下载错误或异常消息，不上传上游原文。

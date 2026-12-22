@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ProjectStore } from '../server/projects/store.ts';
+import { OpenTvTracker } from '../server/tracking.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { makeValidPng } from './fixtures/media.ts';
 
@@ -13,11 +14,12 @@ async function batch(t: TestContext, type: 'image' | 'video', stop: number, reas
   const store = new ProjectStore(dir);
   const { project, canvas } = await store.createProject({ name: 'batch' });
   const model = 'test-' + type;
+  const batchCount = type === 'video' && stop ? 2 : reason === 'cancel' ? 3 : 4;
   const old = { id: 'old', createdAt: '2025-01-01', prompt: 'old', modelId: model };
   const args = [project.id, canvas.id, 'shot'] as const;
   await store.updateCanvas(project.id, canvas.id, {
     nodes: [{ id: 'shot', type, position: { x: 0, y: 0 },
-      data: { nodeType: type, batchCount: 4, label: 'shot', prompt: 'test', model, status: 'idle',
+      data: { nodeType: type, batchCount, label: 'shot', prompt: 'test', model, status: 'idle',
         takeHistory: [old], activeTakeIndex: 0 } }],
     edges: [],
   });
@@ -51,9 +53,10 @@ async function batch(t: TestContext, type: 'image' | 'video', stop: number, reas
     ] };
   };
   const unexpected = async (): Promise<never> => { throw new Error('unexpected provider'); };
-  const executor = new WorkflowExecutor(store, {
-    generateImage: generate, generateVideo: generate, generateText: unexpected, generateAudio: unexpected,
-  });
+  const tracker = new OpenTvTracker({ spmA: null });
+  const capture = t.mock.method(tracker, 'capture');
+  const providers = { generateImage: generate, generateVideo: generate, generateText: unexpected, generateAudio: unexpected };
+  const executor = new WorkflowExecutor(store, providers, {}, tracker);
   if (workflow) {
     const { job } = await executor.runWorkflow(project.id, canvas.id, { all: true, stopOnError: false, idempotencyKey: 'batch' });
     assert.equal(job.status, 'error');
@@ -65,8 +68,8 @@ async function batch(t: TestContext, type: 'image' | 'video', stop: number, reas
     else await run;
   }
   const data = await read();
-  const count = stop ? stop - 1 : 4;
-  assert.deepEqual(keys, Array.from({ length: stop || 4 }, (_, i) => (workflow ? 'batch:shot-b' : 'batch-b') + i));
+  const count = stop ? stop - 1 : batchCount;
+  assert.deepEqual(keys, Array.from({ length: stop || batchCount }, (_, i) => (workflow ? 'batch:shot-b' : 'batch-b') + i));
   assert.deepEqual(data.takeHistory![0], old);
   assert.equal(data.takeHistory!.length, count + 1);
   assert.equal(data.activeTakeIndex, count);
@@ -77,10 +80,23 @@ async function batch(t: TestContext, type: 'image' | 'video', stop: number, reas
     assert.equal(job.totalCostUsd, count / 4);
     if (reason === 'cancel') assert.equal(job.status, 'cancelled');
     assert.deepEqual(data.outputAssets, data.takeHistory![count].outputAssets);
-    assert.equal(data.outputAssets!.length, stop ? 1 : 4);
+    assert.equal(data.outputAssets!.length, stop ? 1 : batchCount);
     assert.deepEqual(data.takeHistory!.slice(1).map(take => take.costUsd), Array(count).fill(0.25));
   }
+  const events = capture.mock.calls.filter(call => call.arguments[0].startsWith('generation_'));
+  assert.deepEqual(events.map(call => call.arguments[0]), ['generation_started', 'generation_finished']);
+  const props = events[1].arguments[1]!;
+  assert.partialDeepStrictEqual(props, { requested_count: batchCount, succeeded_count: count, failed_count: batchCount - count });
+  assert.match(String(props.node_id), /^[0-9a-f]{64}$/);
+  assert.equal(events[0].arguments[1]?.node_id, undefined);
   assert.deepEqual(snapshots, keys.map((_, i) => i + 1));
+  if (reason === 'conflict') {
+    const reopened = new ProjectStore(dir);
+    const recovery = new WorkflowExecutor(reopened, providers);
+    const repaired = await recovery.reconcileCanvasExecutionState(await reopened.getCanvas(project.id, canvas.id));
+    assert.deepEqual(repaired.nodes[0].data.takeHistory, data.takeHistory);
+    assert.deepEqual(repaired.nodes[0].data.outputAssets, data.outputAssets);
+  }
   if (workflow) {
     await executor.selectNodeTake(...args, 1);
     await executor.runNode(project.id, canvas.id, 'next');

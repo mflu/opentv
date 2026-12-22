@@ -102,7 +102,7 @@ export async function repairOnce(opts: RetakeOptions): Promise<CanvasNode[] | un
     report(`progress.retake:${shotNumber}`);
     await check();
     const trace = new GenerationTrace(opts.tracker, {
-      workId: project.id,
+      workId: project.id, canvasId: canvas.id, nodeId: video.id,
       chatId: opts.tracking?.chatId,
       turnId: opts.tracking?.turnId,
       nodeType: 'video',

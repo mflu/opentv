@@ -2179,8 +2179,11 @@ export class WorkflowExecutor {
     const { node: effectiveNode, requiredProviderId } = !guarded && isVideoEditOrder(accepted)
       ? { node: requestedNode, requiredProviderId: undefined } : bindExecutionProvider(requestedNode, options);
     if (!accepted) requireUpscaleReview(effectiveNode, options);
+    let requestedCount = effectiveNode.type === 'image' || effectiveNode.type === 'video'
+      ? Math.max(1, Math.min(4, Math.round(effectiveNode.data.batchCount ?? 1))) : 1;
+    let succeededCount = 0;
     const startGeneration = () => trace.start({
-      workId: project.id, nodeType: effectiveNode.type,
+      workId: project.id, canvasId: canvas.id, nodeId, nodeType: effectiveNode.type,
       chatId: options.tracking?.chatId, turnId: options.tracking?.turnId,
       caller: options.tracking?.caller, runScope: options.tracking?.runScope, ctx: options.tracking?.ctx,
     });
@@ -2190,7 +2193,7 @@ export class WorkflowExecutor {
       const attemptNo = Math.max(targetNode.data.takeHistory?.length ?? 0, this.nodeAttemptCounts.get(key) ?? 0) + 1;
       this.nodeAttemptCounts.set(key, attemptNo);
       startGeneration();
-      trace.finish({ ...input, attemptNo });
+      trace.finish({ ...input, attemptNo, requestedCount, succeededCount });
     };
     const preflightFailure = (error: unknown): never => {
       const terminalError = options.externalMcp && options.signal?.aborted ? new CancelledNodeRun('Node run cancelled', { cause: error }) : error;
@@ -2457,6 +2460,7 @@ export class WorkflowExecutor {
             outputAssets: take.outputAssets, lastCostUsd: total,
           };
         }, jobId, revision, runId);
+        succeededCount++;
         savedBatchTake = true;
         savedTakeCost = total;
         job = this.upsertJob({ ...job, totalCostUsd: total });
@@ -2762,6 +2766,7 @@ export class WorkflowExecutor {
 
         const inputKey = videoOrderInputKey(project, canvas, requestedNode, Boolean(editModel));
         const batchCount = supersededOrder ? 1 : Math.max(1, Math.min(4, Math.round(effectiveNode.data.batchCount ?? 1)));
+        requestedCount = batchCount;
         const savedRefs: AssetRef[] = [];
         let totalVideoCost = 0;
         let hasVideoProviderCost = false;
@@ -2954,6 +2959,7 @@ export class WorkflowExecutor {
               takeHistory: [...history, { ...videoOrder.take, outputAssets: batchRefs, outputMetadataSource: videoMetadataSource }],
               activeTakeIndex: history.length, outputAssets: batchRefs,
             }, jobId, revision);
+            succeededCount++;
             await this.recordVideoOrder(project.id, { ...videoOrder, status: 'saved' });
             videoOrder = undefined;
             job = this.upsertJob({
@@ -3255,6 +3261,7 @@ export class WorkflowExecutor {
         runId,
       );
 
+      succeededCount++;
       const nodeLabel = latestNode.data.label || effectiveNode.type;
       const stalePropagated = await this.propagateDownstreamStale(
         project.id,

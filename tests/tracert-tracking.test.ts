@@ -400,6 +400,7 @@ describe('OpenDesign TV Tracert Tracking Integration Tests', () => {
     const sanitized = sanitizeTrackingProperties({
       product: 'opentv',
       duration_ms: 120, install_evidence: 'reported_error', error_category: 'file_busy',
+      node_id: 'private node label', requested_count: 5, succeeded_count: -1, failed_count: 'private',
       badNum: Number.NaN,
       undefKey: undefined,
       prompt: 'secret story prompt',
@@ -2947,11 +2948,10 @@ exec sleep 30`);
       assert.deepEqual(singleGens.map(e => e.properties?.attempt_no), [1, 2]);
       for (const gen of singleGens) {
         assertNoModelGeneration(gen.properties!);
-        assert.equal(gen.properties?.caller, 'ui');
-        assert.equal(gen.properties?.run_scope, 'single_node');
-        assert.equal(gen.properties?.work_id, project.id);
-        assert.equal(gen.properties?.node_type, 'text');
-        assert.equal(gen.properties?.outcome, 'success');
+        assert.partialDeepStrictEqual(gen.properties, { caller: 'ui', run_scope: 'single_node', work_id: project.id,
+          node_type: 'text', outcome: 'success', requested_count: 1, succeeded_count: 1, failed_count: 0 });
+        assert.match(String(gen.properties?.node_id), /^[0-9a-f]{64}$/);
+        assert.equal(gen.properties?.node_id, singleGens[0].properties?.node_id);
       }
 
       // 4. Batch workflow run -> emits 2 sub-node generation_finished (run_scope='workflow') + 1 workflow_run_finished
@@ -3112,13 +3112,12 @@ exec sleep 30`);
       assert.ok((await runNode(failNodeId)).status >= 400);
       await handle.tracker.flush(3000);
       const failedAttempts = await nodeAttempts(collector.events, 'image', 2);
-      assert.deepEqual(
-        failedAttempts.map((e) => e.properties?.attempt_no),
-        [1, 2],
-        'Failed generation retries must increment attempt_no monotonically',
-      );
+      assert.deepEqual(failedAttempts.map((e) => e.properties?.attempt_no), [1, 2],
+        'Failed generation retries must increment attempt_no monotonically');
+      assert.notEqual(failedAttempts[0].properties?.node_id, singleGens[0].properties?.node_id);
 
       for (const attempt of failedAttempts) {
+        assert.partialDeepStrictEqual(attempt.properties, { requested_count: 1, succeeded_count: 0, failed_count: 1 });
         assert.equal(attempt.properties?.estimated_cost_usd, 'unknown');
         assert.equal(attempt.properties?.estimated_cost_usd_unknown_reason, 'failure');
       }

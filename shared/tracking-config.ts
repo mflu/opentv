@@ -640,9 +640,7 @@ function isForbiddenKey(key: string): boolean {
 
 function sanitizeValue(value: unknown, depth: number): unknown {
   if (value === null || typeof value === 'boolean') return value;
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : undefined;
-  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
   if (typeof value === 'string') {
     if (/(?:^|\s)(?:[a-z][\w+.-]*:\/\/|[a-z]:[\\/]|[~/]?\/|\\\\)|\/projects\//i.test(value)) return undefined;
     return value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value;
@@ -665,6 +663,10 @@ function sanitizeValue(value: unknown, depth: number): unknown {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (count >= MAX_OBJECT_KEYS) break;
       if (isForbiddenKey(k)) continue;
+      if (k === 'node_id' && (typeof v !== 'string' || !/^[0-9a-f]{64}$/.test(v))) continue;
+      if (k === 'requested_count' || k === 'succeeded_count' || k === 'failed_count') {
+        if (typeof v !== 'number' || !Number.isInteger(v) || v < (k === 'requested_count' ? 1 : 0) || v > 4) continue;
+      }
       const sanitized = k === 'work_id' && v !== 'none'
         ? toTrackingWorkId(typeof v === 'string' ? v : undefined)
         : sanitizeValue(v, depth + 1);
@@ -678,9 +680,7 @@ function sanitizeValue(value: unknown, depth: number): unknown {
   return undefined;
 }
 
-export function sanitizeTrackingProperties(
-  props: Record<string, unknown> | undefined,
-): Record<string, unknown> {
+export function sanitizeTrackingProperties(props: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!props || typeof props !== 'object' || Array.isArray(props)) return {};
   const cleaned = sanitizeValue(props, 0);
   return cleaned && typeof cleaned === 'object' && !Array.isArray(cleaned)
