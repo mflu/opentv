@@ -92,6 +92,7 @@ import {
   detectClientPlatform,
   normalizeWheelDeltas,
 } from '@/utils/canvasInput';
+import { editRecoveryId } from './editRecovery';
 import { workflowTargets } from '@/store/workflowTargets';
 import {
   validateCanvasNodeMediaHealth,
@@ -2148,10 +2149,8 @@ const CanvasInner: React.FC = () => {
               nodeId: node.id,
               nodeLabel: canvasNode ? displayNodeLabel(canvasNode.data) : node.id,
               isStale: canvasNode?.data.status === 'completed' && canvasNode?.data.stale === true,
-              runDisabledReason:
-                availability && !availability.ready
-                  ? availability.reason
-                  : mediaIssue?.message,
+              runDisabledReason: canvasNode && editRecoveryId(useAppStore.getState(), canvasNode)
+                ? undefined : availability && !availability.ready ? availability.reason : mediaIssue?.message,
               runFromNodeDisabledReason: workflowDisabledReasonFor([node.id, ...downstreamIds]),
             });
           }}

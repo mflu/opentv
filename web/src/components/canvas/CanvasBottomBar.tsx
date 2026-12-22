@@ -28,6 +28,7 @@ import { useAppStore, type CanvasToolMode, type ViewMode } from '@/store/useAppS
 import { trackUiClick } from '@/tracking/tracert';
 import { useI18n } from '@/store/useI18n';
 import type { CanvasInputMode } from '@/utils/canvasInput';
+import { allEditRecoveries } from './editRecovery';
 import { useCanvasInteraction } from './CanvasInteractionContext';
 
 interface CanvasBottomBarProps {
@@ -83,21 +84,31 @@ export const CanvasBottomBar: React.FC<CanvasBottomBarProps> = ({
     canvas?.nodes.some((n) => n.data.status === 'running' || n.data.status === 'queued'),
   );
   const currentIds = directorBranches ? [...directorBranches.current] : undefined;
-  const workflowDisabledReason = currentIds?.length === 0
+  const blocked = currentIds?.length === 0
     ? copy.noShots
     : workflowDisabledReasonFor(currentIds);
   const hasOtherBranches = Boolean(directorBranches?.other.size);
-  const allDisabledReason = hasOtherBranches && runMenuOpen ? workflowDisabledReasonFor() : undefined;
+  const allBlocked = currentIds ? hasOtherBranches && runMenuOpen && workflowDisabledReasonFor() : blocked;
+  const project = useAppStore(s => allBlocked ? s.getActiveProject() : undefined);
+  const recoveries = React.useMemo(() => allEditRecoveries(canvas, project), [canvas, project]);
+  const workflowDisabledReason = !currentIds && recoveries ? undefined : blocked;
+  const allDisabledReason = recoveries ? undefined : allBlocked || undefined;
   const runLabel = currentIds
     ? copy.runCurrent(currentIds.length)
     : copy.runAll;
 
-  const handleRun = (scope: WorkflowScope) => {
+  const handleRun = async (scope: WorkflowScope) => {
     const currentShots = 'nodeIds' in scope;
     trackUiClick('canvas_run', currentShots ? 'run_selected' : 'run_all', {
       ...(activeProjectId ? { work_id: activeProjectId } : {}),
       ...(currentShots ? { option_value: 'current_shots' } : {}),
     });
+    // Keep a blocked workflow off the submission path even if its orders change after render.
+    if (!currentShots && recoveries) {
+      const { recoverVideoOrder } = useAppStore.getState();
+      for (const id of recoveries) await recoverVideoOrder(id);
+      return;
+    }
     void runWorkflow(scope);
   };
 

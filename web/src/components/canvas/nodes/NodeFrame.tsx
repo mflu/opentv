@@ -1,4 +1,4 @@
-import { isVideoEditOrder } from '@shared/video-order-inputs';
+import { editRecoveryId } from '../editRecovery';
 import { LoginButton } from '../../common/LoginButton';
 import { mediaLimitMessage, sanitizeUserErrorMessage } from '@shared/media-limit';
 import { displayNodeLabel } from '@/utils/nodeVisuals';
@@ -177,11 +177,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
       }),
     [activeCanvas, nodeSnapshot, locale, activeEntities, models, canvasMediaHealth],
   );
-  const recoverEdit = useAppStore(s => {
-    if (nodeType !== 'video') return false;
-    const order = s.getActiveProject()?.videoOrders?.findLast(o => o.canvasId === s.activeCanvasId && o.nodeId === id);
-    return order && !order.supersededBy && (order.status === 'pending' || order.status === 'succeeded') && isVideoEditOrder(order);
-  });
+  const recoverEdit = useAppStore(s => editRecoveryId(s, nodeSnapshot));
   const runDisabledReason = recoverEdit ? undefined : !modelAvailability.ready
     ? modelAvailability.reason
     : mediaIssue?.message;

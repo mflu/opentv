@@ -130,10 +130,17 @@ test('Enter cancels and double clicks submit just one replacement for edits and 
   }
 });
 
-for (const scenario of ['recovery', 'undeclared', 'removed']) {
-  const recovery = scenario === 'recovery';
-  test(recovery ? 'hover Run recovers an edit despite an unavailable draft' :
-    'the dock ignores an edit-like compatible model name when ' + scenario, async t => {
+const scenarios = ['hover', 'dock', 'menu', 'all', 'mixed', 'undeclared', 'removed', 'unpinned'];
+const languages = [
+  { locale: 'zh-CN', run: '运行此节点', mode: '文生视频' },
+  { locale: 'en-US', run: 'Run node', mode: 'Text to Video' },
+] as const;
+for (const { scenario, locale, run, mode } of languages.flatMap(copy => scenarios.map(scenario => ({ scenario, ...copy })))) {
+  const recovery = ['hover', 'dock', 'menu', 'all', 'mixed'].includes(scenario);
+  const title = scenario === 'mixed' ? 'Run All stays disabled when another target could place an order'
+    : recovery ? scenario + ' recovers an edit despite an unavailable draft'
+    : 'the dock ignores an edit-like compatible model name when ' + scenario;
+  test(title + ' in ' + locale, async t => {
     const executablePath = resolveChromeBinary();
     if (!executablePath || !existsSync('web/dist/index.html')) return t.skip('Requires build and Chrome');
     const { runtime, studio, url } = await createTv104Fixture(t, await resolveMediaBinaries());
@@ -154,14 +161,19 @@ for (const scenario of ['recovery', 'undeclared', 'removed']) {
       calls.push((init?.method ?? 'GET') + ' ' + target.pathname);
       return Response.json({ id: 'cut-123', status: 'queued' });
     });
-    await providers.updateUserSettings({ locale: 'zh-CN' });
+    await providers.updateUserSettings({ locale });
     await providers.upsertProvider({ id: providerId, kind: 'openai-compatible', name: 'Studio', enabled: true, baseUrl, apiKey });
     const { project, canvas } = await store.createProject({ name: 'Snow' });
+    const removed = scenario === 'removed' || scenario === 'unpinned';
     const { node } = await store.addNode(project.id, canvas.id, { type: 'video',
-      data: { label: 'Snow', model: recovery ? 'opendesign:removed' : scenario === 'removed' ? 'removed/video-to-video' : model,
+      data: { label: 'Snow', model: recovery ? 'opendesign:removed' : removed ? 'studio/removed-video-to-video' : model,
         providerId: recovery ? 'opendesign-account' : providerId, prompt: 'Snow' } });
     delete node.data.mode;
+    if (scenario === 'unpinned') delete node.data.providerId;
     await store.updateCanvas(project.id, canvas.id, { nodes: [node] });
+    if (scenario === 'mixed') await store.addNode(project.id, canvas.id, {
+      type: 'video', data: { label: 'New draft', model, providerId, prompt: 'Rain' },
+    });
     if (recovery) await store.addProjectCost(project.id, 0, {
       id: 'order', taskId: 'cut-123', canvasId: canvas.id, nodeId: node.id, status: 'pending',
       compatible: { providerId, protocol }, accountHash: videoChannelHash(providerId, protocol, baseUrl, apiKey),
@@ -173,26 +185,39 @@ for (const scenario of ['recovery', 'undeclared', 'removed']) {
     await page.goto(url + '/projects/' + project.id + '/canvas/' + canvas.id, { waitUntil: 'networkidle2' });
     const selector = '.react-flow__node[data-id="' + node.id + '"]';
     await page.waitForSelector(selector);
-    if (recovery) await page.hover(selector);
+    if (scenario === 'hover') await page.hover(selector);
+    else if (scenario === 'menu') await page.click(selector, { button: 'right' });
     else await page.$eval(selector, el => (el as HTMLElement).click());
-    const control = recovery ? '.otv-node-actions button[aria-label="运行此节点"]' : '[data-testid="dock-modes-btn"]';
-    await page.waitForSelector(control, { visible: true });
-    if (recovery) await page.hover(control);
+    const control = scenario === 'hover' ? '.otv-node-actions button[aria-label="' + run + '"]'
+      : scenario === 'menu' ? '.otv-ctx-header + button'
+      : scenario === 'all' || scenario === 'mixed' ? '.otv-bar-run-btn'
+      : recovery ? '[data-testid="dock-run-btn"]' : '[data-testid="dock-modes-btn"]';
+    await page.waitForSelector(control, { visible: true, timeout: 5000 });
+    if (scenario === 'hover') await page.hover(control);
     await page.waitForNetworkIdle();
     const screenshots = browserTestConfig.screenshots;
     if (screenshots) {
       await mkdir(screenshots, { recursive: true });
-      await page.screenshot({ path: join(screenshots, recovery ? 'hover.png' : scenario + '.png') });
+      await page.screenshot({ path: join(screenshots, scenario + '-' + locale + '.png') });
     }
-    if (recovery) {
+    if (scenario === 'mixed') {
+      assert.equal(await page.$eval(control, el => el.matches(':disabled')), true);
+      assert.deepEqual(calls, []);
+    } else if (recovery) {
       assert.equal(await page.$eval(control, el => el.matches(':disabled')), false);
+      if (scenario === 'dock') assert.equal(await page.$eval(control, el => el.textContent?.trim()), expected[locale].check);
+      const submissions: string[] = [];
+      page.on('request', req => {
+        if (req.method() === 'POST' && req.url().endsWith('/run')) submissions.push(req.url());
+      });
       const checked = page.waitForResponse(response => response.url().endsWith('/video-orders/order/recover'));
       await page.click(control);
       assert.ok((await checked).ok());
       await page.waitForNetworkIdle();
+      assert.deepEqual(submissions, []);
       assert.deepEqual(calls, ['GET /v1/videos/cut-123']);
     } else {
-      assert.equal(await page.$eval(control, el => el.textContent?.trim()), '文生视频');
+      assert.equal(await page.$eval(control, el => el.textContent?.trim()), mode);
       assert.deepEqual(calls, []);
     }
   });

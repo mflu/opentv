@@ -938,18 +938,18 @@ export function audioGenerationPrompt(node: CanvasNode, canvas?: CanvasDocument,
 
 export function resolveCanvasVideoMode(canvas: CanvasDocument | undefined, node: CanvasNode, hasImage = false,
   resolved?: ModelDescriptor, hasVideo = false) {
-  if (!node.data.mode?.trim() && resolved?.compatible?.protocol === 'openai-videos') {
+  const { mode, model, inputAssets, providerId } = node.data;
+  const unknownEdit = !providerId && !resolved && normalizeVideoMode(mode, model) === 'video-to-video';
+  if (!mode?.trim() && (resolved?.compatible?.protocol === 'openai-videos' || unknownEdit)) {
     if (isCompatibleVideoEdit(node.data, resolved, hasVideo)) return 'video-to-video';
     return hasImage || getOrderedIncomingEntries(canvas, node.id).some(({ edge }) => isFramePort(edge.targetHandle))
       ? 'image-to-video' : 'text-to-video';
   }
-  const { mode, model, inputAssets } = node.data;
   const seedance = isSeedanceModel(model ?? '');
   const expectsFrame = !hasImage && !parseExplicitVideoMode(mode) && (
     (seedance && inputAssets?.some(asset => asset.kind === 'image')) ||
     getOrderedIncomingEntries(canvas, node.id).some(({ source, edge }) =>
-      isFramePort(edge.targetHandle) || (seedance && getNodeOutputPorts(source.type).some(port => port.channel === 'image')))
-  );
+      isFramePort(edge.targetHandle) || (seedance && getNodeOutputPorts(source.type).some(port => port.channel === 'image'))));
   return normalizeVideoMode(mode, model, hasImage || expectsFrame);
 }
 

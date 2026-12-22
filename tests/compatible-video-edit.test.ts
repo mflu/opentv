@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { resolveMediaBinaries } from '../server/media/ffmpeg.ts';
 import { compatibleEditRequest, generateOpenAIVideo, validateCompatibleEdit } from '../server/providers/compatible-video.ts';
-import { collectConsumedNodeMediaRefs, validateCanvasNodeInputs, mediaHealthKey, NodeValidationError, validateCanvasNodeMediaHealth } from '../shared/node-validation.ts';
+import { resolveCanvasVideoMode, collectConsumedNodeMediaRefs, validateCanvasNodeInputs, mediaHealthKey, NodeValidationError, validateCanvasNodeMediaHealth } from '../shared/node-validation.ts';
 import { captureRunInputs } from '../server/workflows/run-review.ts';
 import { reviewModel, reviewRow, videoChoices } from '../shared/run-review.ts';
 import { ProjectStore } from '../server/projects/store.ts';
@@ -472,6 +472,17 @@ test('mixed models still create videos from an implicit first frame', async t =>
   assert.equal(calls[0], baseUrl + '/videos');
   assert.ok(posts[0].has('input_reference'));
   assert.ok(!posts[0].has('video'));
+});
+
+test('a missing unpinned model cannot imply video editing from its name', () => {
+  const node = { id: 'missing', type: 'video' as const, position: { x: 0, y: 0 }, data: {
+    label: 'Snow', nodeType: 'video' as const, status: 'idle' as const, model: 'studio/removed-video-to-video', prompt: 'Snow',
+  } };
+  assert.equal(resolveCanvasVideoMode(undefined, node), 'text-to-video');
+  assert.equal(resolveCanvasVideoMode(undefined, node, true), 'image-to-video');
+  assert.equal(validateCanvasNodeInputs(undefined, node, { models: [] }), null);
+  const explicit = { ...node, data: { ...node.data, mode: 'video-to-video' } };
+  assert.equal(validateCanvasNodeInputs(undefined, explicit, { models: [] })?.code, 'video_v2v_missing_video');
 });
 
 test('a video input, edit-like name and alias cannot authorize editing or silently submit creation', async t => {
