@@ -9,10 +9,8 @@ import type {
   AgentErrorCode,
   AgentFileOperation,
   AgentFollowUpMode,
-  AgentMessagePhase,
-  AgentModelOption,
-  AgentPermissionMode,
-  AgentSessionState,
+  AgentMessagePhase, AgentModelOption,
+  AgentPermissionMode, AgentSessionState,
   AgentToolEvent, AgentTurnActivity, AgentTurnFeedback,
   AgentUsage,
 } from './agent-types.ts';
@@ -947,6 +945,8 @@ export interface AgentSession {
 }
 
 export interface WorkflowJob {
+  nodeFailures?: import('./workflow-scope.ts').NodeFailure[];
+  batchWarning?: number;
   workflowJobId?: string;
   videoDispatch?: { status: 'submitting' | 'stopped'; workspaceId?: string };
   videoTask?: Pick<VideoOrder, 'taskId' | 'workspaceId' | 'status' | 'actualCostUsd'>;

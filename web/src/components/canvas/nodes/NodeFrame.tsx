@@ -1,3 +1,4 @@
+import { failureGuide } from '@/i18n/workflow-failure';
 import { isVideoEditOrder } from '@shared/video-order-inputs';
 import { LoginButton } from '../../common/LoginButton';
 import { mediaLimitMessage, sanitizeUserErrorMessage } from '@shared/media-limit';
@@ -127,6 +128,18 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
   const isBusy = isActive || isQueued;
   const isUploading = data.uploadState === 'uploading';
   const isError = data.status === 'error';
+  const batchWarning = useAppStore(s => {
+    if (!isError || (nodeType !== 'image' && nodeType !== 'video') || !data.lastJobId) return;
+    // A long workflow can push early child jobs out of the recent jobs list.
+    for (const job of s.jobs) {
+      if (job.id === data.lastJobId && job.batchWarning !== undefined) return job.batchWarning;
+      if (job.projectId !== activeProjectId || job.canvasId !== s.activeCanvasId) continue;
+      const failure = job.nodeFailures?.find(f => f.nodeId === id);
+      if (failure?.reason === 'skipped') return;
+      if (failure?.jobId === data.lastJobId) return failure.batchWarning;
+    }
+    return (data.batchCount ?? 1) > 1 ? data.batchCount : undefined;
+  });
   const pricingEnabled = useAppStore(s => s.runtimeConfig.featureFlags.pricingPageEnabled);
   const isVideoDownloadFailure = isOpenDesignVideoDownloadError(data.errorMessage);
   const errorHookId = nodeErrorHookId(data.errorCode, isVideoDownloadFailure);
@@ -504,6 +517,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
               <RiErrorWarningLine size={12} className="otv-node-error-icon" />
               <span className="otv-node-error-summary" data-wrap={data.errorCode === 'input_image_rejected' || undefined}>{displayError}</span>
             </div>
+            {!!batchWarning && <span className="otv-batch-warning">{failureGuide[locale].batch(batchWarning)}</span>}
             {errorHookId === 'node_402_topup' && <NodeBalanceCost node={nodeSnapshot} />}
             {rejectedInput && !hasOpenOrder && (
               <Button

@@ -1,3 +1,4 @@
+import { batchWarning, nodeFailure } from './failure-summary.ts';
 import { classifyNodeStatusPatch, settledIdleStatus } from './node-status.ts';
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
@@ -3382,6 +3383,7 @@ export class WorkflowExecutor {
         queueAhead: undefined,
         queueReason: undefined,
         ...(isCancelled || error instanceof VideoPendingError ? {} : { error: msg }),
+        batchWarning: isCancelled ? undefined : batchWarning(effectiveNode, costUsd !== undefined || !!videoOrder || recovering || (dispatched && !rejected)),
         message: msg,
         finishedAt: new Date().toISOString(),
       });
@@ -3968,16 +3970,10 @@ export class WorkflowExecutor {
     this.abortControllers.set(jobId, wfController);
 
     let job = this.upsertJob({
-      id: jobId,
-      projectId: project.id,
-      canvasId: initialCanvas.id,
-      kind: 'workflow',
-      cancellable: true,
-      status: 'running',
-      progress: 0,
+      id: jobId, projectId: project.id, canvasId: initialCanvas.id,
+      kind: 'workflow', cancellable: true, status: 'running', progress: 0,
       message: `progress.start:${totalNodes}`,
-      startedAt,
-      runningStartedAt: startedAt,
+      startedAt, runningStartedAt: startedAt,
     });
 
     options.onWorkflowStarted?.(job.id);
@@ -4006,6 +4002,7 @@ export class WorkflowExecutor {
     const unavailable = new Set<string>();
     const recoveredVideos = new Set<string>();
     const failures: string[] = [];
+    const nodeFailures: NonNullable<WorkflowJob['nodeFailures']> = [];
     let unconfirmedVideo: VideoPendingError | undefined; // Reported after the other shots settle.
     const incoming = new Map<string, string[]>();
     for (const edge of scheduled.edges) {
@@ -4062,6 +4059,7 @@ export class WorkflowExecutor {
           // Propagate a failed dependency through the graph, even if a prior take exists.
           if (!recovering(node) && incoming.get(node.id)?.some(id => unavailable.has(id))) {
             unavailable.add(node.id);
+            nodeFailures.push({ nodeId: node.id, reason: 'skipped' });
             await this.setNodeStatus(project.id, initialCanvas.id, node.id, 'error', {
               errorMessage: '上游节点未完成，已跳过。请先重试失败的上游节点。',
             }, undefined, revision, jobId);
@@ -4090,6 +4088,7 @@ export class WorkflowExecutor {
             }
             const problem = message || '请先核对这一镜的首帧与相邻镜头。';
             unavailable.add(id);
+            nodeFailures.push({ nodeId: id, reason: 'other' });
             heldNodes++;
             failures.push(problem);
             await this.setNodeStatus(project.id, initialCanvas.id, id, 'error', {
@@ -4360,6 +4359,7 @@ export class WorkflowExecutor {
             }
             executedNodes += 1;
             failedNodes += 1;
+            nodeFailures.push(nodeFailure(node, reason, preReg && this.getJob(preReg.jobId), project, initialCanvas.id));
             const detail = { error: reason, ...trace.failureDetails(node.type) };
             firstFailure ??= detail;
             const workspaceFatal = isWorkspaceFatalError(reason);
@@ -4548,7 +4548,7 @@ export class WorkflowExecutor {
         ? `${failures.length} 个节点失败，跳过 ${unavailable.size - failures.length} 个依赖节点。请重试 ${failures[0]}`
         : undefined;
       job = this.upsertJob({
-        ...job,
+        ...job, nodeFailures: nodeFailures.length ? nodeFailures : undefined,
         status: error ? 'error' : 'completed',
         progress: Math.round((succeededNodes / totalNodes) * 100),
         error,
@@ -4582,7 +4582,7 @@ export class WorkflowExecutor {
           ? error.message
           : String(error);
       this.upsertJob({
-        ...job,
+        ...job, nodeFailures: nodeFailures.length ? nodeFailures : undefined,
         status: isCancelled ? 'cancelled' : error instanceof VideoPendingError ? 'waiting' : 'error',
         progress: Math.round((succeededNodes / totalNodes) * 100),
         ...(isCancelled || error instanceof VideoPendingError ? {} : { error: msg }),
