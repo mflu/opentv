@@ -8,7 +8,7 @@ import { localizeTemplateInputs } from './template-inputs.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { resolveCanvasVideoMode, validationMessage, canvasMediaInputs, getOrderedIncomingEntries, isWorkflowSource, collectConsumedNodeMediaRefs, NodeValidationError, applyNodeOverrides, validateCanvasWorkflowInputs } from '../../shared/node-validation.ts';
-import type { AssetRef, CanvasDocument, CanvasNode, ModelDescriptor, ProjectMetadata } from '../../shared/types.ts';
+import type { AssetRef, CanvasDocument, CanvasNode, NodeTake, ModelDescriptor, ProjectMetadata } from '../../shared/types.ts';
 import { reviewModel, reviewRow, type RunChoice, type RunConfirmation, type RunReview, type RunRow } from '../../shared/run-review.ts';
 import type { VideoSpec, WorkflowScope } from '../../shared/workflow-scope.ts';
 import { CanvasRevisionConflictError, type ProjectStore } from '../projects/store.ts';
@@ -76,6 +76,33 @@ export async function takeFingerprints(store: ProjectStore, projectId: string, i
   return {
     inputFingerprint: inputs ? digest([inputs, files]) : undefined,
     outputDigest: digest(files.map((file, index) => [assets[index].kind, file[2]])),
+  };
+}
+
+export async function prepareTakeHistory(store: ProjectStore, projectId: string, take: NodeTake, comparison: CanvasNode,
+  inputs: string | undefined, canAccessProject: ProjectAccess | undefined) {
+  // Compare against the selection before the batch, not its intermediate takes.
+  const prior = comparison.data.takeHistory?.at(comparison.data.activeTakeIndex ?? -1);
+  let priorDigest: string | undefined;
+  if (take.outputAssets?.length) {
+    const fingerprints = await takeFingerprints(store, projectId, inputs, take.outputAssets, canAccessProject)
+      // fail-open: missing fingerprints disable reuse without discarding saved media.
+      .catch(() => undefined);
+    if (fingerprints) Object.assign(take, fingerprints);
+    if (take.outputDigest && prior?.outputAssets?.length && !prior.outputDigest) {
+      const previous = await takeFingerprints(store, projectId, undefined, prior.outputAssets, canAccessProject)
+        // fail-open: an unavailable older asset must not prevent saving the new result.
+        .catch(() => undefined);
+      priorDigest = previous?.outputDigest;
+    }
+  }
+  return (existing: CanvasNode) => {
+    const history = [...(existing.data.takeHistory ?? [])];
+    if (priorDigest && prior) {
+      const index = history.findIndex(item => item.id === prior.id);
+      if (index >= 0) history[index] = { ...history[index], outputDigest: priorDigest };
+    }
+    return { takeHistory: [...history, take], activeTakeIndex: history.length };
   };
 }
 

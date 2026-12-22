@@ -13,7 +13,7 @@ import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { resolveInputAsset, unresolvedInputReason, type ProjectAccess } from '../projects/source-access.ts';
-import { captureRunInputs, fingerprint as reviewFingerprint, takeFingerprints } from './run-review.ts';
+import { captureRunInputs, fingerprint as reviewFingerprint, prepareTakeHistory } from './run-review.ts';
 import type { RunChoice } from '../../shared/run-review.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -882,7 +882,7 @@ export class WorkflowExecutor {
     canvasId: string,
     nodeId: string,
     status: NodeStatus | ((existing: CanvasNode) => NodeStatus),
-    extra: Partial<CanvasNode['data']> = {},
+    patch: Partial<CanvasNodeData> | ((node: CanvasNode) => Partial<CanvasNodeData>) = {},
     expectedJobId?: string,
     revision = new ExecutionRevision(),
     runId?: string,
@@ -909,6 +909,7 @@ export class WorkflowExecutor {
               return { patch: {}, meta: { updatedNode: null } };
             }
             const resolvedStatus = typeof status === 'function' ? status(existing) : status;
+            const extra = typeof patch === 'function' ? patch(existing) : patch;
             transitionKind = classifyNodeStatusPatch(extra);
             const merged: CanvasNode = {
               ...existing,
@@ -2317,6 +2318,13 @@ export class WorkflowExecutor {
       job = this.upsertJob({ ...job, message });
       options.reportDirection?.(message);
     };
+    let savedTakeCost = 0;
+    let savedBatchTake = false;
+    const recordCost = async (total: number) => {
+      if (total <= 0) return;
+      const updated = await this.store.addProjectCost(project.id, total);
+      emitEvent({ type: 'project:updated', projectId: project.id, payload: { project: updated } });
+    };
     let claimed = false, dispatched = false, priorDispatch = false, priorVideoTake = false;
     let started = preRegisteredOwned;
     let currentNodeVisualStatus: NodeStatus = preRegisteredOwned || deferVideoRunning ? 'queued' : 'running';
@@ -2434,6 +2442,25 @@ export class WorkflowExecutor {
       const currentNode = canvas.nodes.find((n) => n.id === nodeId)!;
 
       const updatePatch: Partial<CanvasNode['data']> = {};
+      const saveBatchTake = async (fields: Pick<NodeTake, 'costUsd' | 'outputAssets' | 'aspectRatio' | 'durationSec' | 'mode' | 'outputMetadataSource'>) => {
+        const take: NodeTake = {
+          id: `take-${randomUUID().slice(0, 6)}`, createdAt: new Date().toISOString(),
+          modelId: usedModel, providerId: usedProviderId, prompt: combinedPrompt,
+          ...(resolvedTakeResolution !== undefined ? { resolution: resolvedTakeResolution } : {}),
+          ...fields,
+        };
+        const total = savedTakeCost + (take.costUsd ?? 0);
+        canvas = await this.setNodeStatus(project.id, canvas.id, nodeId, 'running', existing => {
+          const history = existing.data.takeHistory ?? [];
+          return {
+            takeHistory: [...history, take], activeTakeIndex: history.length,
+            outputAssets: take.outputAssets, lastCostUsd: total,
+          };
+        }, jobId, revision, runId);
+        savedBatchTake = true;
+        savedTakeCost = total;
+        job = this.upsertJob({ ...job, totalCostUsd: total });
+      };
       const modeLower = (effectiveNode.data.mode || '').toLowerCase();
       const executionIdempotencyKey = supersededOrder && isVideoEditOrder(supersededOrder)
         ? `replace-edit:${project.id}:${supersededOrder.id}` : options.idempotencyKey?.trim() || `${jobId}:${effectiveNode.id}`;
@@ -2614,7 +2641,6 @@ export class WorkflowExecutor {
         let totalImageCost = 0;
         let hasProviderCost = false;
         let anyResultOutputs = 0;
-        const extraTakes: NodeTake[] = [];
 
         for (let batchIdx = 0; batchIdx < batchCount; batchIdx++) {
           priorDispatch ||= !!options.externalMcp && dispatched;
@@ -2706,24 +2732,15 @@ export class WorkflowExecutor {
             });
           }
           anyResultOutputs += res.outputs.length;
-          if (batchIdx < batchCount - 1 && batchRefs.length > 0) {
-            extraTakes.push({
-              id: `take-${randomUUID().slice(0, 6)}`,
-              createdAt: new Date().toISOString(),
-              modelId: usedModel,
-              providerId: usedProviderId,
+          if (batchCount > 1 && (batchIdx < batchCount - 1 || controller.signal.aborted) && batchRefs.length > 0) {
+            await saveBatchTake({
               ...(aspectRatio !== undefined ? { aspectRatio } : {}),
-              ...(resolvedTakeResolution !== undefined ? { resolution: resolvedTakeResolution } : {}),
-              prompt: combinedPrompt,
               costUsd: res.costUsd ?? (usedModel ? computeEstimatedCostUsd(usedModel, { count: batchRefs.length }) : 0),
               outputAssets: batchRefs,
             });
           }
         }
         updatePatch.outputAssets = savedRefs;
-        if (extraTakes.length > 0) {
-          (updatePatch as Record<string, unknown>).__extraTakes = extraTakes;
-        }
       } else if (effectiveNode.type === 'video') {
         const videoReview = upscale && 'kind' in upscale ? upscale : undefined;
         const isLipsync = videoMode === 'lipsync';
@@ -2748,13 +2765,12 @@ export class WorkflowExecutor {
         const savedRefs: AssetRef[] = [];
         let totalVideoCost = 0;
         let hasVideoProviderCost = false;
-        const extraTakes: NodeTake[] = [];
         const sharedQueueTicket =
           options.queueTicket ?? (batchCount > 1 ? getOpenDesignVideoQueue().allocateTicket() : undefined);
         for (let batchIdx = 0; batchIdx < batchCount; batchIdx++) {
           priorDispatch ||= !!options.externalMcp && dispatched;
           trace.move('generate');
-          priorVideoTake ||= extraTakes.length > 0;
+          priorVideoTake ||= savedBatchTake;
           dispatched = priorVideoTake || !this.providers.checksDispatch;
           const batchSeed = effectiveNode.data.seed !== undefined ? effectiveNode.data.seed + batchIdx : undefined;
           const orderId = batchIdx === batchCount - 1 ? jobId : `${jobId}-b${batchIdx}`;
@@ -2946,27 +2962,18 @@ export class WorkflowExecutor {
               videoTask: undefined,
               runningStartedAt: undefined,
             });
-          } else if (batchIdx < batchCount - 1 && batchRefs.length > 0) {
-            extraTakes.push({
-              id: `take-${randomUUID().slice(0, 6)}`,
-              createdAt: new Date().toISOString(),
-              modelId: usedModel,
-              providerId: usedProviderId,
+          } else if (!videoOrder && batchCount > 1 && (batchIdx < batchCount - 1 || controller.signal.aborted) && batchRefs.length > 0) {
+            await saveBatchTake({
               ...(aspectRatio !== undefined ? { aspectRatio } : {}),
-              ...(resolvedTakeResolution !== undefined ? { resolution: resolvedTakeResolution } : {}),
               ...(resolvedTakeDurationSec !== undefined ? { durationSec: resolvedTakeDurationSec } : {}),
               mode: validationContext.mode,
               outputMetadataSource: savedVideo.outputMetadataSource,
-              prompt: combinedPrompt,
               costUsd: res.costUsd ?? (usedModel ? computeEstimatedCostUsd(usedModel, { durationSec }) : 0),
               outputAssets: batchRefs,
             });
           }
         }
         updatePatch.outputAssets = savedRefs;
-        if (extraTakes.length > 0) {
-          (updatePatch as Record<string, unknown>).__extraTakes = extraTakes;
-        }
         updatePatch.adaptContinuity = undefined;
         if (reader && usedModel?.startsWith('opendesign:') && savedRefs.length === 1 &&
             productionSequence(canvas)?.cuts.some(c => c.left.video.id === nodeId)) {
@@ -3184,8 +3191,6 @@ export class WorkflowExecutor {
         effectiveNode.type === 'image' ||
         effectiveNode.type === 'video' ||
         effectiveNode.type === 'editor';
-      const extraTakes = ((updatePatch as Record<string, unknown>).__extraTakes as NodeTake[] | undefined) ?? [];
-      delete (updatePatch as Record<string, unknown>).__extraTakes;
       const take: NodeTake = {
         ...(videoOrder?.take.upscaleNeedsReview && { upscaleNeedsReview: true as const }),
         id: videoOrder?.take.id ?? `take-${randomUUID().slice(0, 6)}`,
@@ -3211,9 +3216,7 @@ export class WorkflowExecutor {
           ? { durationSec: resolvedTakeDurationSec }
           : {}),
         prompt: combinedPrompt,
-        costUsd: videoOrder ? videoOrder.take.costUsd : (extraTakes.length > 0 && costUsd !== undefined
-          ? Math.max(0, costUsd - extraTakes.reduce((sum, t) => sum + (t.costUsd ?? 0), 0))
-          : costUsd),
+        costUsd: videoOrder ? videoOrder.take.costUsd : savedBatchTake ? Math.max(0, costUsd - savedTakeCost) : costUsd,
         durationMs,
         ...(updatePatch.outputText !== undefined
           ? { textContent: updatePatch.outputText }
@@ -3222,23 +3225,8 @@ export class WorkflowExecutor {
           ? { outputAssets: updatePatch.outputAssets }
           : {}),
       };
-      const nextTakes = [...(latestNode.data.takeHistory ?? []), ...extraTakes, take];
-      if (updatePatch.outputAssets?.length) {
-        const inputs = reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined;
-        const fingerprints = await takeFingerprints(this.store, project.id, inputs, updatePatch.outputAssets, options.canAccessProject)
-          .catch(() => undefined);
-        if (fingerprints) Object.assign(take, fingerprints);
-        // Older takes have no digest. Backfill only the active comparison, never the full history.
-        const index = latestNode.data.activeTakeIndex ?? (latestNode.data.takeHistory?.length ?? 0) - 1;
-        const prior = latestNode.data.takeHistory?.[index];
-        if (take.outputDigest && prior?.outputAssets?.length && !prior.outputDigest) {
-          const previous = await takeFingerprints(this.store, project.id, undefined, prior.outputAssets, options.canAccessProject)
-            .catch(() => undefined);
-          if (previous) nextTakes[index] = { ...prior, outputDigest: previous.outputDigest };
-        }
-      }
-      updatePatch.takeHistory = nextTakes;
-      updatePatch.activeTakeIndex = nextTakes.length - 1;
+      const appendTake = await prepareTakeHistory(this.store, project.id, take, videoOrder ? latestNode : currentNode,
+        reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject);
       if (!latestNode.data.model && !options.overrides?.model && usedModel) {
         updatePatch.model = usedModel;
         if (usedProviderId) {
@@ -3251,8 +3239,9 @@ export class WorkflowExecutor {
         canvas.id,
         nodeId,
         'completed',
-        {
+        existing => ({
           ...updatePatch,
+          ...appendTake(existing),
           rejectedImage: undefined,
           lastCostUsd: videoOrder ? take.costUsd : costUsd,
           lastDurationMs: durationMs,
@@ -3260,7 +3249,7 @@ export class WorkflowExecutor {
           stale: false,
           staleReason: undefined,
           staleSince: undefined,
-        },
+        }),
         jobId,
         revision,
         runId,
@@ -3287,13 +3276,9 @@ export class WorkflowExecutor {
 
       if (videoOrder) {
         await this.recordVideoOrder(project.id, { ...videoOrder, status: 'saved' });
-      } else if (costUsd > 0) {
-        const updatedProject = await this.store.addProjectCost(project.id, costUsd);
-        emitEvent({
-          type: 'project:updated',
-          projectId: project.id,
-          payload: { project: updatedProject },
-        });
+      } else {
+        savedTakeCost = 0;
+        await recordCost(costUsd);
       }
 
       if (guarded) await receipt.finish();
@@ -3385,6 +3370,9 @@ export class WorkflowExecutor {
         message: msg,
         finishedAt: new Date().toISOString(),
       });
+      if (savedTakeCost > 0) {
+        await recordCost(savedTakeCost).catch(() => console.warn('Could not record partial batch cost'));
+      }
       const terminalError = options.externalMcp && isCancelled ? new CancelledNodeRun('Node run cancelled', { cause: error }) : error;
       if (trace.started || (!recovering && !imageRejection && !(error instanceof NodeValidationError) && !(error instanceof CanvasRevisionConflictError))) {
         emitGenerationFinished({
@@ -4324,6 +4312,11 @@ export class WorkflowExecutor {
               totalCostUsd: Number(totalCostUsd.toFixed(5)),
             });
           } catch (reason) {
+            const partialCost = preReg && this.jobs.get(preReg.jobId)?.totalCostUsd;
+            if (partialCost) {
+              totalCostUsd += partialCost;
+              job = this.upsertJob({ ...job, totalCostUsd: Number(totalCostUsd.toFixed(5)) });
+            }
             settledErrorsByNode.set(node.id, reason);
             const childUserCancelled = Boolean(
               preReg &&
