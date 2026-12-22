@@ -1,3 +1,4 @@
+import { recoveryOwner, restoreOrderFailure } from './restore-order-failure.ts';
 import { classifyNodeStatusPatch, settledIdleStatus } from './node-status.ts';
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
@@ -2049,11 +2050,12 @@ export class WorkflowExecutor {
     }
   }
 
-  private async restoreVideoOrder(project: ProjectMetadata, order: VideoOrder, revision: ExecutionRevision, signal?: AbortSignal) {
+  private async restoreVideoOrder(project: ProjectMetadata, order: VideoOrder, revision: ExecutionRevision,
+    signal?: AbortSignal, checkingJobId?: string, canAccessProject?: ProjectAccess) {
     if (!this.providers.recoverVideo) throw new NodeValidationError('Video recovery unavailable / 暂时无法查询视频订单');
     const { canvasId, nodeId, take: { durationSec, resolution } } = order;
-    const projectId = project.id;
-    const receipt = new ExecutionReceipt(project.rootDir, canvasId, nodeId);
+    const projectId = project.id, receipt = new ExecutionReceipt(project.rootDir, canvasId, nodeId);
+    const owner = await recoveryOwner(this.store, project, order, checkingJobId);
     let failureMessage: string | undefined;
     const buffer = await this.providers.recoverVideo(order, async (status, cost, upscaleNeedsReview, message) => {
       if (upscaleNeedsReview) order.take.upscaleNeedsReview = true;
@@ -2064,13 +2066,9 @@ export class WorkflowExecutor {
       order.take.costUsd = cost ?? order.take.costUsd;
       await this.recordVideoOrder(projectId, order);
     }, signal);
-    if (!buffer && order.status === 'failed') {
-      const canvas = await this.setNodeStatus(projectId, canvasId, nodeId, 'error', {
-        ...(failureMessage === inputImageCode && { errorCode: inputImageCode, rejectedImage: order.imageInputs }),
-        errorMessage: failureMessage === inputImageCode ? inputImageMessage : failureMessage ?? `Cloud video task ${order.taskId} failed. / 云端视频任务（${order.taskId}）未成功。`,
-      }, order.jobId ?? order.id, revision);
-      return { status: order.status, canvas, code: failureMessage === inputImageCode ? inputImageCode : undefined };
-    }
+    if (!buffer && order.status === 'failed') return restoreOrderFailure(this.store, projectId, order,
+      failureMessage ?? `Cloud video task ${order.taskId} failed. / 云端视频任务（${order.taskId}）未成功。`,
+      revision, this.setNodeStatus.bind(this), owner, canAccessProject);
     if (!buffer) return { status: order.status, waitTimedOut: order.waitTimedOut };
     signal?.throwIfAborted();
     const current = await this.store.getCanvas(projectId, canvasId);
@@ -2359,9 +2357,11 @@ export class WorkflowExecutor {
           await checkCurrent();
           const { taskId, workspaceId, status, actualCostUsd } = order;
           job = this.upsertJob({ ...job, videoTask: { taskId, workspaceId, status, actualCostUsd } });
-          const result = await this.restoreVideoOrder(latest, order, revision, controller.signal);
+          const result = await this.restoreVideoOrder(latest, order, revision, controller.signal,
+            preRegisteredOwned ? jobId : undefined, options.canAccessProject);
           if (result.code === inputImageCode) {
             if (!switched || guarded || order.compatible) {
+              if (result.detached) started = false;
               throw new OpenDesignMediaError('video', 200, inputImageMessage, undefined, undefined, 'poll');
             }
             rejectedImage = order.imageInputs;
